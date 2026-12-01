@@ -74,6 +74,10 @@
   const note = document.getElementById("formNote");
   const submitBtn = document.getElementById("quoteSubmitBtn");
   if (form) {
+    // Bot defense: humans need seconds to fill the form; scripts don't.
+    // The backend enforces a minimum fill time using this timestamp.
+    const formOpenedAt = Date.now();
+
     const showNote = (message, isError) => {
       note.hidden = false;
       note.style.color = isError ? "#dc2626" : "";
@@ -112,6 +116,7 @@
         /* fall through; backend verifies and fails closed */
       }
 
+      const honeypot = form.elements.website;
       const payload = {
         name: form.name.value.trim(),
         phone: form.phone.value.trim(),
@@ -119,6 +124,9 @@
         service: form.service.value,
         details: form.details.value.trim(),
         captcha_token: captchaToken,
+        // Keyless bot checks enforced server-side:
+        website: honeypot ? honeypot.value : "",
+        elapsed_ms: Date.now() - formOpenedAt,
       };
 
       if (submitBtn) {

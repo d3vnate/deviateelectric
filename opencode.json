@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "aws-mcp": {
+      "type": "local",
+      "enabled": true,
+      "command": [
+        "uvx",
+        "mcp-proxy-for-aws@latest",
+        "https://aws-mcp.us-east-1.api.aws/mcp",
+        "--metadata",
+        "INSTALL_SOURCE=aws-cli"
+      ],
+      "environment": {
+        "AWS_MCP_PROXY_PROFILES": "deviate-electric"
+      }
+    }
+  }
+}

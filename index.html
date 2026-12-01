@@ -237,6 +237,8 @@
           </select>
         </label>
         <label>Details<textarea name="details" rows="4" placeholder="Describe the job…"></textarea></label>
+        <!-- Honeypot: invisible to people, bots fill it in and are silently dropped -->
+        <label class="hp-field" aria-hidden="true">Website<input type="text" name="website" tabindex="-1" autocomplete="off" /></label>
         <input type="hidden" name="captcha_token" id="captchaToken" autocomplete="off" />
         <button class="btn btn-primary btn-block" type="submit" id="quoteSubmitBtn">Request My Free Quote</button>
         <p class="form-note" id="formNote" role="status" hidden>Thanks! We’ll reach out within one business day.</p>

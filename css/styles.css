@@ -576,6 +576,17 @@ img, svg { vertical-align: middle; }
   color: rgba(255, 255, 255, 0.5);
 }
 
+/* ---------- Honeypot anti-bot field (never shown to humans) ---------- */
+.hp-field {
+  position: absolute !important;
+  left: -9999px !important;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
 /* ---------- Reveal animations ---------- */
 .reveal {
   opacity: 0;

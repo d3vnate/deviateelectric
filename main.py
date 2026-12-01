@@ -1,9 +1,11 @@
 """App Engine backend for deviateelectric.com.
 
 Exposes POST /send-email, which:
-  1. Validates the incoming quote-request payload.
-  2. Verifies the reCAPTCHA v3 token against Google.
-  3. Delivers the inquiry to the owner via Amazon SES (SendEmail API).
+  1. Applies keyless bot defenses: per-IP rate limiting, a honeypot field,
+     a minimum form-fill time, and a service allow-list.
+  2. Validates the incoming quote-request payload.
+  3. Verifies the reCAPTCHA v3 token against Google (when provisioned).
+  4. Delivers the inquiry to the owner via Amazon SES (SendEmail API).
 
 Stdlib only (urllib + hmac/hashlib for SigV4) so no requirements.txt is
 needed. Credentials come from environment variables injected via Secret
@@ -16,6 +18,9 @@ Optional overrides:
   - CONTACT_EMAIL       (recipient, default donny@deviateelectric.com)
   - SENDER_ADDRESS      (SES-verified identity, default donny@deviateelectric.com)
   - RECAPTCHA_MIN_SCORE (default 0.5)
+  - MIN_FILL_SECONDS    (minimum seconds to fill the form, default 3)
+  - RATE_LIMIT_MAX      (submissions per IP per window, default 5)
+  - RATE_LIMIT_WINDOW_S (rate-limit window in seconds, default 600)
 """
 
 import datetime
@@ -25,6 +30,8 @@ import json
 import logging
 import os
 import re
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,10 +47,15 @@ DEFAULT_CONTACT_EMAIL = "donny@deviateelectric.com"
 DEFAULT_SENDER_ADDRESS = "donny@deviateelectric.com"
 SENDER_DISPLAY_NAME = "Deviate Electric"
 MIN_CAPTCHA_SCORE = float(os.environ.get("RECAPTCHA_MIN_SCORE", "0.5"))
+MIN_FILL_SECONDS = float(os.environ.get("MIN_FILL_SECONDS", "3"))
+RATE_LIMIT_MAX = int(os.environ.get("RATE_LIMIT_MAX", "5"))
+RATE_LIMIT_WINDOW_S = int(os.environ.get("RATE_LIMIT_WINDOW_S", "600"))
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 PHONE_RE = re.compile(r"^[\d\s()+.-]{7,20}$")
 
+# The honeypot field ("website") is invisible in the page; a human never
+# fills it, so any value means an automated submission.
 FIELD_LIMITS = {
     "name": 120,
     "phone": 40,
@@ -51,6 +63,16 @@ FIELD_LIMITS = {
     "service": 80,
     "details": 2000,
     "captcha_token": 500,
+    "website": 200,
+}
+
+# Must mirror the <select> options in index.html.
+SERVICE_ALLOWLIST = {
+    "Residential",
+    "Commercial",
+    "Industrial",
+    "Emergency repair",
+    "Inspection / Audit",
 }
 
 
@@ -63,6 +85,29 @@ def _clean(value, limit):
     if value is None:
         return ""
     return str(value)[:limit].strip()
+
+
+# In-process sliding-window rate limiter. Per-instance state, which is
+# plenty for this site's traffic; a distributed store is overkill here.
+_RATE_STATE = {}
+_RATE_LOCK = threading.Lock()
+
+
+def _rate_limited(ip):
+    """True if `ip` has hit RATE_LIMIT_MAX submissions in the window."""
+    now = time.time()
+    with _RATE_LOCK:
+        hits = [t for t in _RATE_STATE.get(ip, []) if now - t < RATE_LIMIT_WINDOW_S]
+        if len(hits) >= RATE_LIMIT_MAX:
+            _RATE_STATE[ip] = hits
+            return True
+        hits.append(now)
+        _RATE_STATE[ip] = hits
+        if len(_RATE_STATE) > 1000:  # opportunistic pruning of stale IPs
+            cutoff = now - RATE_LIMIT_WINDOW_S * 2
+            for stale in [k for k, v in _RATE_STATE.items() if not v or v[-1] < cutoff]:
+                _RATE_STATE.pop(stale, None)
+    return False
 
 
 def _http_post_json(url, payload, headers=None, timeout=15):
@@ -184,8 +229,13 @@ def _sign_sigv4(method, url, headers, body_bytes, region, service):
     return headers
 
 
-def _send_via_ses(subject, text):
-    """Send via the SES query protocol (form-encoded Action/Version params)."""
+def _send_via_ses(subject, text, reply_to=None):
+    """Send via the SES query protocol (form-encoded Action/Version params).
+
+    When `reply_to` is provided, replies from the recipient are routed to
+    that address (the email submitted in the form) instead of the sender.
+    SES does not require the Reply-To address to be a verified identity.
+    """
     sender = os.environ.get("SENDER_ADDRESS", DEFAULT_SENDER_ADDRESS).strip()
     recipient = os.environ.get("CONTACT_EMAIL", DEFAULT_CONTACT_EMAIL).strip()
 
@@ -199,6 +249,8 @@ def _send_via_ses(subject, text):
         "Message.Body.Text.Charset": "UTF-8",
         "Message.Body.Text.Data": text,
     }
+    if reply_to:
+        params["ReplyToAddresses.member.1"] = reply_to
     body_bytes = urllib.parse.urlencode(params).encode("utf-8")
     endpoint = SES_ENDPOINT_TEMPLATE.format(region=AWS_REGION)
     headers = {"content-type": "application/x-www-form-urlencoded; charset=utf-8"}
@@ -239,6 +291,29 @@ def _handle_send_email(environ, start_response):
         return _respond(start_response, 400, {"ok": False, "error": "Invalid JSON body."})
 
     fields = {key: _clean(payload.get(key), FIELD_LIMITS[key]) for key in FIELD_LIMITS}
+    try:
+        elapsed_ms = float(payload.get("elapsed_ms"))
+    except (TypeError, ValueError):
+        elapsed_ms = -1.0  # missing/garbage -> treated as instant (bot-like)
+
+    ip = (
+        environ.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+        or environ.get("REMOTE_ADDR", "unknown")
+    )
+
+    # 1. Rate limit: cheap, and shields the captcha/SES calls from floods.
+    if _rate_limited(ip):
+        log.info("Rate limit exceeded for %s — submission dropped", ip)
+        return _respond(
+            start_response,
+            429,
+            {"ok": False, "error": "Too many requests. Please try again later."},
+        )
+
+    # 2. Honeypot: answer as if it worked so the bot stays unaware; no email.
+    if fields["website"]:
+        log.info("Honeypot tripped — submission from %s dropped", ip)
+        return _respond(start_response, 200, {"ok": True})
 
     if not fields["name"] or not fields["phone"]:
         return _respond(
@@ -253,6 +328,22 @@ def _handle_send_email(environ, start_response):
             start_response, 400, {"ok": False, "error": "That email address looks off."}
         )
 
+    # 3. Fill time: humans take seconds to read and type; scripts post at
+    # once. Under MIN_FILL_SECONDS (or missing) -> silent drop.
+    if elapsed_ms < MIN_FILL_SECONDS * 1000:
+        log.info(
+            "Fill time too short (%.0f ms) from %s — submission dropped", elapsed_ms, ip
+        )
+        return _respond(start_response, 200, {"ok": True})
+
+    # 4. Service allow-list: the real form only submits known options.
+    if fields["service"] and fields["service"] not in SERVICE_ALLOWLIST:
+        return _respond(
+            start_response,
+            400,
+            {"ok": False, "error": "Please choose a valid project type."},
+        )
+
     passed, score = _verify_recaptcha(fields["captcha_token"])
     if not passed:
         log.info("Rejected submission (captcha fail, score=%s)", score)
@@ -261,7 +352,13 @@ def _handle_send_email(environ, start_response):
         )
 
     try:
-        _send_via_ses(_build_subject(fields["service"], fields["name"]), _build_text(fields))
+        # Route replies to the address submitted in the form (when provided)
+        # so the recipient's "Reply" goes to the customer, not the sender.
+        _send_via_ses(
+            _build_subject(fields["service"], fields["name"]),
+            _build_text(fields),
+            reply_to=fields["email"] or None,
+        )
     except Exception as exc:  # noqa: BLE001 - report anything that breaks dispatch
         log.exception("Failed to dispatch email (%s: %s)", type(exc).__name__, exc)
         return _respond(
