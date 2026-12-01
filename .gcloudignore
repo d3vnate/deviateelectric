@@ -16,7 +16,11 @@
 # Python pycache:
 __pycache__/
 
-# Local generated secrets (contain live AWS credentials):
+# Local generated secrets:
 infra/.secrets/
+# Local tooling and deployment scripts are not part of the served app
+infra/
+opencode.json
+AGENTS.md
 # Ignored by the build system
 /setup.cfg

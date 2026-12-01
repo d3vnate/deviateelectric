@@ -5,44 +5,49 @@ Exposes POST /send-email, which:
      a minimum form-fill time, and a service allow-list.
   2. Validates the incoming quote-request payload.
   3. Verifies the reCAPTCHA v3 token against Google (when provisioned).
-  4. Delivers the inquiry to the owner via Amazon SES (SendEmail API).
+  4. Delivers the inquiry to the owner via the PrivateEmail SMTP server.
 
-Stdlib only (urllib + hmac/hashlib for SigV4) so no requirements.txt is
-needed. Credentials come from environment variables injected via Secret
-Manager (see app.yaml):
-  - AWS_ACCESS_KEY_ID
-  - AWS_SECRET_ACCESS_KEY
-  - AWS_SES_REGION      (default us-east-1)
+Stdlib only (urllib for reCAPTCHA, smtplib/ssl for mail) so no
+requirements.txt is needed. Credentials arrive as environment variables
+injected at deploy time from Secret Manager (see app.yaml and
+infra/deploy.sh):
+  - SMTP_PASSWORD       (PrivateEmail mailbox password)
   - RECAPTCHA_SECRET_KEY
 Optional overrides:
+  - SMTP_HOST           (default smtp.privateemail.com)
+  - SMTP_PORT           (default 465, implicit TLS)
+  - SMTP_USER           (login name, default SENDER_ADDRESS)
+  - SMTP_TIMEOUT        (seconds, default 15)
   - CONTACT_EMAIL       (recipient, default donny@deviateelectric.com)
-  - SENDER_ADDRESS      (SES-verified identity, default donny@deviateelectric.com)
+  - SENDER_ADDRESS      (From address, default donny@deviateelectric.com)
   - RECAPTCHA_MIN_SCORE (default 0.5)
   - MIN_FILL_SECONDS    (minimum seconds to fill the form, default 3)
   - RATE_LIMIT_MAX      (submissions per IP per window, default 5)
   - RATE_LIMIT_WINDOW_S (rate-limit window in seconds, default 600)
 """
 
-import datetime
-import hashlib
-import hmac
 import json
 import logging
 import os
 import re
+import smtplib
+import ssl
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
+from email.message import EmailMessage
+from email.utils import formataddr
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("deviate-electric")
 
-SES_ENDPOINT_TEMPLATE = "https://email.{region}.amazonaws.com"
 RECAPTCHA_VERIFY_URL = "https://www.google.com/recaptcha/api/siteverify"
 
-AWS_REGION = os.environ.get("AWS_SES_REGION", "us-east-1")
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.privateemail.com")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
+SMTP_TIMEOUT = float(os.environ.get("SMTP_TIMEOUT", "15"))
+
 DEFAULT_CONTACT_EMAIL = "donny@deviateelectric.com"
 DEFAULT_SENDER_ADDRESS = "donny@deviateelectric.com"
 SENDER_DISPLAY_NAME = "Deviate Electric"
@@ -182,92 +187,39 @@ def _build_text(fields):
     return "\n".join(lines)
 
 
-def _sign_sigv4(method, url, headers, body_bytes, region, service):
-    """Minimal AWS Signature V4 signer (stdlib only). Mutates `headers`."""
-    access_key = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
-    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
-    if not access_key or not secret_key:
-        raise ApiError("AWS credentials are not configured")
+def _send_via_smtp(subject, text, reply_to=None):
+    """Send the inquiry through the PrivateEmail SMTP server.
 
-    parsed = urllib.parse.urlsplit(url)
-    amz_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    date_stamp = amz_date[:8]
-    canonical_uri = parsed.path or "/"
-    canonical_query = parsed.query.replace("+", "%20")
-
-    # Headers that participate in the signature must be present BEFORE
-    # the canonical request is assembled.
-    headers["host"] = parsed.netloc
-    headers["x-amz-date"] = amz_date
-    session_token = os.environ.get("AWS_SESSION_TOKEN", "").strip()
-    if session_token:
-        headers["x-amz-security-token"] = session_token
-
-    signed_headers = sorted(h.lower() for h in headers)
-    canonical_headers = "".join(f"{h}:{str(headers[h]).strip()}\n" for h in signed_headers)
-    signed_headers_str = ";".join(signed_headers)
-    payload_hash = hashlib.sha256(body_bytes).hexdigest()
-
-    canonical_request = "\n".join([method, canonical_uri, canonical_query,
-                                   canonical_headers, signed_headers_str, payload_hash])
-    scope = f"{date_stamp}/{region}/{service}/aws4_request"
-    string_to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope,
-                                hashlib.sha256(canonical_request.encode()).hexdigest()])
-
-    def _mac(key, msg):
-        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
-
-    k_date = _mac(("AWS4" + secret_key).encode(), date_stamp)
-    k_region = _mac(k_date, region)
-    k_service = _mac(k_region, service)
-    signing_key = _mac(k_service, "aws4_request")
-    signature = hmac.new(signing_key, string_to_sign.encode(), hashlib.sha256).hexdigest()
-
-    authorization = (f"AWS4-HMAC-SHA256 Credential={access_key}/{scope}, "
-                     f"SignedHeaders={signed_headers_str}, Signature={signature}")
-    headers["authorization"] = authorization
-    return headers
-
-
-def _send_via_ses(subject, text, reply_to=None):
-    """Send via the SES query protocol (form-encoded Action/Version params).
-
-    When `reply_to` is provided, replies from the recipient are routed to
-    that address (the email submitted in the form) instead of the sender.
-    SES does not require the Reply-To address to be a verified identity.
+    Uses implicit TLS on port 465 (App Engine standard blocks outbound port
+    25 but permits 465/587). Logs in as the mailbox user; the From address
+    defaults to that same identity. When `reply_to` is provided, replies
+    from the recipient are routed to that address (the email submitted in
+    the form) instead of the sender.
     """
     sender = os.environ.get("SENDER_ADDRESS", DEFAULT_SENDER_ADDRESS).strip()
     recipient = os.environ.get("CONTACT_EMAIL", DEFAULT_CONTACT_EMAIL).strip()
+    user = os.environ.get("SMTP_USER", sender).strip()
+    password = os.environ.get("SMTP_PASSWORD", "").strip()
+    if not password:
+        raise ApiError("SMTP password is not configured")
 
-    params = {
-        "Action": "SendEmail",
-        "Version": "2010-12-01",
-        "Source": f"{SENDER_DISPLAY_NAME} <{sender}>",
-        "Destination.ToAddresses.member.1": recipient,
-        "Message.Subject.Charset": "UTF-8",
-        "Message.Subject.Data": subject,
-        "Message.Body.Text.Charset": "UTF-8",
-        "Message.Body.Text.Data": text,
-    }
+    message = EmailMessage()
+    message["Subject"] = subject
+    message["From"] = formataddr((SENDER_DISPLAY_NAME, sender))
+    message["To"] = recipient
     if reply_to:
-        params["ReplyToAddresses.member.1"] = reply_to
-    body_bytes = urllib.parse.urlencode(params).encode("utf-8")
-    endpoint = SES_ENDPOINT_TEMPLATE.format(region=AWS_REGION)
-    headers = {"content-type": "application/x-www-form-urlencoded; charset=utf-8"}
-    _sign_sigv4("POST", endpoint, headers, body_bytes, AWS_REGION, "ses")
+        message["Reply-To"] = reply_to
+    message.set_content(text)
 
-    req = urllib.request.Request(endpoint, data=body_bytes, method="POST")
-    for key, val in headers.items():
-        if val:
-            req.add_header(key.title(), val)
+    context = ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            resp.read()
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:2000]
-        raise ApiError(f"SES responded with HTTP {exc.code}: {detail}") from exc
-    except urllib.error.URLError as exc:
-        raise ApiError(str(exc.reason)) from exc
+        with smtplib.SMTP_SSL(
+            SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT, context=context
+        ) as smtp:
+            smtp.login(user, password)
+            smtp.send_message(message)
+    except (smtplib.SMTPException, OSError) as exc:
+        raise ApiError(f"{type(exc).__name__}: {exc}") from exc
 
 
 def _respond(start_response, status_code, payload):
@@ -301,7 +253,7 @@ def _handle_send_email(environ, start_response):
         or environ.get("REMOTE_ADDR", "unknown")
     )
 
-    # 1. Rate limit: cheap, and shields the captcha/SES calls from floods.
+    # 1. Rate limit: cheap, and shields the captcha/SMTP calls from floods.
     if _rate_limited(ip):
         log.info("Rate limit exceeded for %s — submission dropped", ip)
         return _respond(
@@ -354,7 +306,7 @@ def _handle_send_email(environ, start_response):
     try:
         # Route replies to the address submitted in the form (when provided)
         # so the recipient's "Reply" goes to the customer, not the sender.
-        _send_via_ses(
+        _send_via_smtp(
             _build_subject(fields["service"], fields["name"]),
             _build_text(fields),
             reply_to=fields["email"] or None,

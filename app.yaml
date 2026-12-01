@@ -2,18 +2,18 @@
 runtime: python312
 env: standard
 
-# Secrets live in Secret Manager. Reference them by replacing deviate-electric
-# (create with: gcloud secrets create NAME --data-file=key.txt)
+# Secrets live in Secret Manager. App Engine does not expand these
+# references at runtime, so infra/deploy.sh resolves them before deploying.
 env_variables:
-  AWS_ACCESS_KEY_ID: projects/deviate-electric/secrets/aws-ses-access-key-id/versions/latest
-  AWS_SECRET_ACCESS_KEY: projects/deviate-electric/secrets/aws-ses-secret-access-key/versions/latest
+  SMTP_PASSWORD: projects/deviate-electric/secrets/privateemail-smtp-password/versions/latest
+  SMTP_HOST: smtp.privateemail.com
+  SMTP_PORT: "465"
+  SMTP_USER: donny@deviateelectric.com
+  SENDER_ADDRESS: donny@deviateelectric.com
+  CONTACT_EMAIL: donny@deviateelectric.com
   # TEMPORARILY DISABLED until reCAPTCHA keys are provisioned.
   # Uncomment (and create the secret) to re-enable bot protection:
   # RECAPTCHA_SECRET_KEY: projects/deviate-electric/secrets/recaptcha-secret-key/versions/latest
-  # Optional overrides:
-  AWS_SES_REGION: us-east-2
-  # CONTACT_EMAIL: donny@deviateelectric.com
-  # SENDER_ADDRESS: donny@deviateelectric.com
   # RECAPTCHA_MIN_SCORE: "0.5"
 
 handlers:

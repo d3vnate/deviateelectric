@@ -8,6 +8,9 @@
 # the original template. The rendered file exists only transiently and is
 # restored on any exit path (incl. Ctrl-C). Secrets never enter git.
 #
+# The only secret is the PrivateEmail SMTP password; everything else in
+# app.yaml is non-sensitive configuration.
+#
 # Usage: ./infra/deploy.sh
 # =============================================================================
 set -euo pipefail
@@ -38,10 +41,8 @@ def secret_value(name: str) -> str:
 
 # Map each Secret Manager reference to its live value.
 mapping = {
-    "projects/deviate-electric/secrets/aws-ses-access-key-id/versions/latest":
-        secret_value("aws-ses-access-key-id"),
-    "projects/deviate-electric/secrets/aws-ses-secret-access-key/versions/latest":
-        secret_value("aws-ses-secret-access-key"),
+    "projects/deviate-electric/secrets/privateemail-smtp-password/versions/latest":
+        secret_value("privateemail-smtp-password"),
 }
 
 rendered = template
