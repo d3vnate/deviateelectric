@@ -30,8 +30,12 @@ step() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 step "Preflight: verifying gcloud"
 command -v gcloud >/dev/null || { echo "ERROR: gcloud CLI not found"; exit 1; }
 
-GCLOUD_PROJECT=$(gcloud config get-value core.project 2>/dev/null || true)
-[[ -n "$GCLOUD_PROJECT" ]] || { echo "ERROR: no gcloud project selected (gcloud config set project <id>)"; exit 1; }
+GCLOUD_PROJECT="${GCLOUD_PROJECT:-$(gcloud config list --format='value(core.project)' 2>/dev/null || true)}"
+if [[ -z "$GCLOUD_PROJECT" ]]; then
+  echo "ERROR: no gcloud project selected (gcloud config set project <id>)"
+  echo "       Alternatively: GCLOUD_PROJECT=<project-id> ./infra/setup.sh"
+  exit 1
+fi
 echo "GCP project: $GCLOUD_PROJECT"
 
 store_secret() { # store_secret <name> <file>
