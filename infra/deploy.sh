@@ -37,6 +37,14 @@ def secret_value(name: str) -> str:
     ).stdout.rstrip("\n")
     if not out:
         sys.exit(f"ERROR: secret '{name}' resolved to an empty value")
+    bad = sorted({ch for ch in out if ord(ch) < 0x20 or ord(ch) == 0x7f})
+    if bad:
+        shown = ", ".join(f"0x{ord(ch):02x}" for ch in bad)
+        sys.exit(
+            f"ERROR: secret '{name}' contains control characters ({shown}). "
+            "This usually means terminal paste escapes were stored with the value. "
+            "Re-add the secret from a file or with printf, then redeploy."
+        )
     return out
 
 # Map each Secret Manager reference to its live value.
